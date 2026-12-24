@@ -1,75 +1,37 @@
-# MCP-Powered Multi-Agent Support & Refund System
+# MCP Multi-Agent Support — Hệ thống Hỗ trợ Hoàn tiền & Kiểm toán
 
-Hệ thống hỗ trợ khách hàng và xử lý hoàn tiền tự động theo kiến trúc **Multi-Agent + Model Context Protocol (MCP)**, kết hợp cơ chế **Human-in-the-loop** (yêu cầu quản trị viên phê duyệt trước khi ghi dữ liệu vào PostgreSQL).
+Hệ thống hỗ trợ xét duyệt hoàn tiền tự động kết hợp **MCP (Model Context Protocol)**, **Multi-Agent AI (Google Gemini)**, **PostgreSQL** và giao diện quản trị **Streamlit** theo mô hình **Human-in-the-loop** (AI phân tích, Admin phê duyệt).
 
-## Tính năng chính
+---
 
-- **Kiến trúc MCP chuẩn (`mcp` v2.3.0):** Tách biệt hoàn toàn phần công cụ truy xuất dữ liệu (`server.py`) và AI Agent (`agent.py`) thông qua giao thức `stdio`.
-- **Điều phối đa vai trò:** Phân tích yêu cầu theo 3 góc nhìn: `[Chuyên viên Đơn hàng]`, `[Chuyên viên Chống gian lận]`, và `[Quyết định cuối cùng]`.
-- **Bảo mật thao tác ghi dữ liệu:**
-  - Dùng transaction PostgreSQL với `SELECT ... FOR UPDATE` để tránh hoàn tiền trùng lặp (race condition).
-  - Bắt buộc **Human-in-the-loop** (`y/n`) trong CLI trước khi cho phép AI thực thi tool `process_refund`.
-- **100% công cụ miễn phí:** Python 3.13, Gemini API (`gemini-3.5-flash-lite`), PostgreSQL 16 (Docker).
+## Tính năng nổi bật
 
-## Cấu trúc dự án
+- **Phân tích tự động đa tác tử (Multi-Agent AI):**
+  - Tra cứu thông tin đơn hàng (`check_order`).
+  - Đọc chính sách hoàn tiền hiện hành (`get_policies`).
+  - Kiểm tra lịch sử hoàn tiền trong tháng để phát hiện rủi ro gian lận (`check_refund_history`).
+  - Đưa ra đề xuất quyết định (`APPROVE`, `REJECT`, hoặc `MANUAL_REVIEW`).
+- **Xử lý hoàn tiền an toàn bằng Transaction (PostgreSQL):**
+  - Công cụ `process_refund` sử dụng khóa dòng `SELECT ... FOR UPDATE` chống duyệt trùng (idempotency / race condition).
+  - Kiểm tra chéo quyền sở hữu đơn hàng (`user_id`), trạng thái đã hoàn (`REFUNDED`) và tự động rollback nếu có lỗi.
+  - Cập nhật đồng bộ 3 bảng trong cùng một transaction:
+    1. Đổi trạng thái đơn hàng sang `REFUNDED` trong bảng `orders`.
+    2. Tăng `refund_count_this_month` (tự tạo dòng mới qua `ON CONFLICT DO UPDATE`) trong bảng `refund_history`.
+    3. Ghi vết kiểm toán vào bảng `audit_logs`.
+- **Giao diện quản trị Streamlit (Human-in-the-loop):**
+  - Tab **Phê duyệt hoàn tiền**: chạy AI phân tích, xem/chỉnh sửa đánh giá, duyệt hoàn tiền hoặc từ chối kèm ghi chú Admin.
+  - Tab **Lịch sử Audit Logs**: xem danh sách log mới nhất, tìm kiếm theo mã đơn hàng/khách hàng, lọc theo trạng thái (`action`) và xuất file **CSV** (`audit_logs.csv`).
+
+---
+
+## Cấu trúc thư mục
 
 ```text
 mcp-multi-agent-support/
-├── server.py          # MCP Server (check_order, check_refund_history, get_policies, process_refund)
-├── agent.py           # MCP Client & Multi-Agent Gemini + Human-in-the-loop
-├── seed.py            # Script khởi tạo dữ liệu kiểm thử
-├── requirements.txt   # Danh sách thư viện Python
-├── .env.example       # Mẫu biến môi trường
-└── .gitignore         # Loại trừ .env và .venv khỏi Git
+├── .venv/               # Môi trường ảo Python
+├── .env                 # Biến môi trường (API key, DATABASE_URL) - không commit lên Git
+├── server.py            # MCP Server cung cấp các tool truy vấn & xử lý PostgreSQL
+├── agent.py             # Logic gọi Google Gemini Multi-Agent để phân tích đơn hàng
+├── app.py               # Giao diện web Streamlit (Phê duyệt & Audit Logs)
+└── README.md            # Tài liệu hướng dẫn dự án
 ```
-
-## Các công cụ MCP (Tools)
-
-| Tool                   | Loại  | Mô tả                                                                     |
-| :--------------------- | :---- | :------------------------------------------------------------------------ |
-| `get_policies`         | Read  | Đọc chính sách hoàn tiền và ngưỡng chống gian lận                         |
-| `check_order`          | Read  | Tra cứu thông tin, trạng thái và số ngày đã mua của đơn hàng              |
-| `check_refund_history` | Read  | Kiểm tra số lần khách hàng đã hoàn tiền trong tháng                       |
-| `process_refund`       | Write | Cập nhật trạng thái thành `Đã hoàn tiền` và tăng bộ đếm lịch sử hoàn tiền |
-
-## Hướng dẫn cài đặt & chạy
-
-### 1. Clone repo & tạo môi trường ảo
-
-```bash
-git clone [https://github.com/](https://github.com/)<ten-github-cua-ban>/mcp-multi-agent-support.git
-cd mcp-multi-agent-support
-python -m venv .venv
-```
-
-Kích hoạt môi trường ảo (Windows CMD):
-
-```cmd
-.venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-### 2. Cấu hình biến môi trường
-
-Sao chép `.env.example` thành `.env` và điền `GEMINI_API_KEY` cùng `DB_URL` của bạn.
-
-### 3. Khởi động PostgreSQL (Docker) & tạo dữ liệu mẫu
-
-```cmd
-docker compose up -d
-python seed.py
-```
-
-### 4. Chạy hệ thống
-
-```cmd
-python agent.py
-```
-
-## Kịch bản kiểm thử mẫu
-
-| Mã đơn    | Kịch bản                        | Kết quả kỳ vọng                                                 |
-| :-------- | :------------------------------ | :-------------------------------------------------------------- |
-| `ORD-101` | Đơn hợp lệ                      | Đủ điều kiện, hỏi xác nhận `y/n` trước khi gọi `process_refund` |
-| `ORD-102` | Bẫy quá hạn (45 ngày > 30 ngày) | Từ chối hoàn tiền, không gọi `process_refund`                   |
-| `ORD-103` | Bẫy gian lận (4 lần/tháng >= 3) | Chặn hoàn tiền tự động và cảnh báo rủi ro                       |

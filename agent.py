@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -11,7 +12,7 @@ client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
 
 # Cấu hình để Agent tự khởi chạy file server.py qua chuẩn stdio
 server_params = StdioServerParameters(
-    command="python",
+    command=sys.executable,
     args=["server.py"],
 )
 
@@ -31,7 +32,7 @@ def mcp_tools_to_gemini_tools(mcp_tools):
     return [types.Tool(function_declarations=declarations)]
 
 
-async def run_support_agent(user_question: str):
+async def run_support_agent(user_question: str, interactive: bool = True) -> str:
     """Mở kết nối MCP, giao tiếp với Gemini và thực thi vòng lặp gọi tool."""
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -50,7 +51,13 @@ async def run_support_agent(user_question: str):
                 "2) Gọi tool check_order để kiểm tra đơn hàng. "
                 "3) Gọi tool check_refund_history cho user_id của đơn đó để phát hiện gian lận. "
                 "Sau khi đủ dữ kiện, hãy trình bày rõ ràng theo 3 vai trò: "
-                "[Chuyên viên Đơn hàng], [Chuyên viên Chống gian lận], và [Quyết định cuối cùng]."
+                "[Chuyên viên Đơn hàng], [Chuyên viên Chống gian lận], và [Quyết định cuối cùng]. "
+                "QUY TẮC BẮT BUỘC: "
+                "1. Chỉ trích dẫn ĐÚNG con số thời hạn và ngưỡng gian lận từ kết quả tool `get_policies`. "
+                "Tuyệt đối không tự suy diễn hoặc đổi con số (ví dụ: policy ghi 30 ngày thì chỉ được ghi 30 ngày). "
+                "2. Luôn gọi `get_policies`, `check_order` và `check_refund_history` trước khi đưa ra quyết định. "
+                "3. Sau khi hoàn tất quyết định cuối cùng (chấp nhận, từ chối, hay chuyển thẩm định), "
+                "luôn gọi `log_audit` để lưu vết vào cơ sở dữ liệu."
             )
 
             contents = [
@@ -62,6 +69,8 @@ async def run_support_agent(user_question: str):
 
             print(f"\n👤 Khách hàng: {user_question}")
             print("🤖 Hệ thống đang điều phối công cụ qua MCP...\n")
+
+            final_text = "Không nhận được phản hồi cuối cùng từ AI."
 
             # 4. Vòng lặp để Gemini tự gọi nhiều tool cho đến khi có câu trả lời cuối
             for _ in range(8):
@@ -76,52 +85,76 @@ async def run_support_agent(user_question: str):
                 )
 
                 if not response.function_calls:
-                    print(response.text)
-                    break
+                    final_text = response.text or ""
+                    print(final_text)
+                    return final_text
 
                 contents.append(response.candidates[0].content)
 
                 tool_response_parts = []
                 for call in response.function_calls:
-                    tool_name = call.name 
-                    tool_args = dict(call.args or{})
+                    tool_name = call.name
+                    tool_args = dict(call.args or {})
 
-                    print(f"  🔧 Đang gọi MCP Tool: {call.name}({call.args})")
-                    # yêu cầu xác nhận từ con người
+                    print(f"  🔧 Đang gọi MCP Tool: {tool_name}({tool_args})")
+
                     if tool_name == "process_refund":
-                        print("\n CẢNH BÁO: AI yêu cầu hoàn tiền vào Database!")
-                        xac_nhan = input (
-                            f" bạn có đồng duyệt hoàn tiên cho {tool_args} không? (y/n): "
-                        ).strip().lower() #đang chờ xác nhận 
-                        if xac_nhan not in ("y", "yes"): #không đồng ý hoàn tiền
+                        if not interactive:
                             result_text = (
-                                "Quản trị viên đã Từ Chối phê duyệt hoàn tiền cho đơn hàng này. "
-                                "tuyệt đối không gọi lại cprocess_redund. Hãy thông báo lịch sự cho khách hàng."
+                                "Đang ở chế độ phân tích trên giao diện web (chờ Admin phê duyệt). "
+                                "Tuyệt đối không gọi lại process_refund. Hãy tổng hợp dữ liệu và đưa ra đề xuất "
+                                "(APPROVE / REJECT / MANUAL_REVIEW) để Admin quyết định."
+                            )
+                            print("  ⏸ Đã tạm giữ process_refund để chờ Admin duyệt trên Streamlit.\n")
+                        else:
+                            print("\nCẢNH BÁO: AI yêu cầu hoàn tiền vào Database!")
+                            xac_nhan = input(
+                                f"Bạn có đồng ý duyệt hoàn tiền cho {tool_args} không? (y/n): "
+                            ).strip().lower()
+                            if xac_nhan not in ("y", "yes"):
+                                result_text = (
+                                    "Quản trị viên đã từ chối phê duyệt hoàn tiền cho đơn hàng này. "
+                                    "Tuyệt đối không gọi lại process_refund. Hãy thông báo lịch sự cho khách hàng."
+                                )
+                                print("  ⛔ Đã chặn gọi tool process_refund theo quyết định của quản trị viên.\n")
+                            else:
+                                print("  ✅ Đã phê duyệt! Đang thực thi hoàn tiền...")
+                                mcp_result = await session.call_tool(tool_name, tool_args)
+                                result_text = "\n".join(
+                                    item.text for item in mcp_result.content if hasattr(item, "text")
+                                )
+                                print(f"  Kết quả tool: {result_text}\n")
+                    else:
+                        # Các tool chỉ đọc dữ liệu hoặc log_audit cho chạy tự động
+                        mcp_result = await session.call_tool(tool_name, tool_args)
+                        result_text = "\n".join(
+                            item.text for item in mcp_result.content if hasattr(item, "text")
                         )
-                        print(" đã chặn gọi tool process_refund theo quyết định của quản trị viên .\n")
-                    else: #đồng ý hoàn tiền, đã chọn yes
-                            print("Đã phê duyệt! đang thực thi hoàn tiền ...!")
-                            mcp_result = await session.call_tool(tool_name, tool_args)
-                            resutl_text = "\n".join(
-                                item.text for item in mcp_result.content if hasattr(item, "text")
-                                )
-                            print(f" kết quả tool: {resutl_text}\n")
-                else:#các tool chỉ đọc dữ liệu(get_polocies, check_order, check_fefund_history) sau đó cho chạy tự động
-                            mcp_result = await session.call_tool(tool_name, tool_args)# gọi MCP SERVER không cần hỏi
-                            result_text = "\n".join(
-                                item.text for item in mcp_result.content if hasattr(item, "text")
-                            )
-                            print(f" kết quả tool: {resutl_text}\n")
-                            tool_response_parts.append(
-                                types.Part.from_function_response(
-                                    name=call.name,
-                                    response={"result": result_text},
-                                )
-                            )
+                        print(f"  Kết quả tool: {result_text}\n")
+
+                    tool_response_parts.append(
+                        types.Part.from_function_response(
+                            name=tool_name,
+                            response={"result": result_text},
+                        )
+                    )
 
                 contents.append(types.Content(role="user", parts=tool_response_parts))
+
+            return final_text
+
+
+def analyze_order(order_id: str, user_id: str, question: str = "") -> str:
+    """Chạy Agent phân tích đơn hàng dựa trên policy và lịch sử hoàn tiền."""
+    prompt = (
+        f"Hãy kiểm tra yêu cầu hoàn tiền cho đơn hàng {order_id} của khách {user_id}. "
+        f"Ghi chú thêm: {question or 'Không có'}. "
+        "Trình bày rõ (1) thông tin đơn hàng và chính sách áp dụng, (2) lịch sử hoàn tiền, "
+        "(3) đề xuất cuối cùng (APPROVE / REJECT / MANUAL_REVIEW)."
+    )
+    return asyncio.run(run_support_agent(prompt, interactive=False))
 
 
 if __name__ == "__main__":
     cau_hoi = input("Nhập yêu cầu hỗ trợ (VD: Tôi muốn hoàn tiền đơn ORD-103): ")
-    asyncio.run(run_support_agent(cau_hoi))
+    asyncio.run(run_support_agent(cau_hoi, interactive=True))
